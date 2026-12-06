@@ -113,8 +113,15 @@ volumes:
 COMPOSE
 
 # --- Caddyfile: TLS termination + reverse proxy -----------------------------
+# The access log records every request with its status, duration and size,
+# including requests that never reach the app (e.g. an upload Caddy gives up on
+# with a 502). Caddy redacts Authorization and Cookie headers by default.
 cat > "$APP_DIR/Caddyfile" <<CADDYFILE
 ${DOMAIN} {
+    log {
+        output stdout
+        format json
+    }
     reverse_proxy app:8000
 }
 CADDYFILE
