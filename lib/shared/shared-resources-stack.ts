@@ -31,6 +31,15 @@ export class SharedResourcesStack extends cdk.Stack {
           maxImageCount: 5,
           tagStatus: ecr.TagStatus.UNTAGGED,
         },
+        // Every build is pushed under its commit hash, so the rule above never
+        // matches them and they piled up (68 images, ~59 GB by Dec 2026). Keep
+        // the newest 3: the live release plus two to roll back to. ECR requires
+        // the "any" rule to come last.
+        {
+          description: 'Keep only the newest 3 images',
+          maxImageCount: 3,
+          tagStatus: ecr.TagStatus.ANY,
+        },
       ],
       removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
