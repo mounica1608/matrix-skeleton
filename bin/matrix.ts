@@ -15,6 +15,7 @@ import * as elbv2 from 'aws-cdk-lib/aws-elasticloadbalancingv2';
 import { ElastiCacheStack } from '../lib/shared/elasticache-stack';
 import { ScheduledTaskStack } from '../lib/shared/scheduled-task-stack';
 import { MonitoringStack } from '../lib/shared/monitoring-stack';
+import { EmailStack } from '../lib/shared/email-stack';
 import * as events from 'aws-cdk-lib/aws-events';
 
 // Import configuration
@@ -320,5 +321,20 @@ if (computeMode === 'ecs' && stagingAlbStack && casemasterRedisStack) {
   monitoringStack.addDependency(stagingAlbStack);
   monitoringStack.addDependency(casemasterRedisStack);
 }
+
+// ─── Email: Amazon SES for Law Connect notifications ─────────────────────────
+// SMTP credentials: scripts/create-ses-smtp-credentials.sh (kept out of CloudFormation).
+new EmailStack(app, 'CasemasterEmailStack', {
+  env: env,
+  hostedZoneId: commonConfig.hostedZone.id,
+  hostedZoneName: commonConfig.hostedZone.name,
+  fromAddress: `no-reply@${commonConfig.hostedZone.name}`,
+  smtpUserName: 'lawconnect-ses-smtp',
+  description: 'Amazon SES domain identity (DKIM in Route 53) and a send-only SMTP user',
+  tags: {
+    ...commonConfig.tags,
+    Project: projectsConfig.casemaster.name,
+  },
+});
 
 app.synth();
