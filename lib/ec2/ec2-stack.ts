@@ -11,6 +11,8 @@ import * as codebuild from 'aws-cdk-lib/aws-codebuild';
 import * as codepipeline from 'aws-cdk-lib/aws-codepipeline';
 import * as codepipeline_actions from 'aws-cdk-lib/aws-codepipeline-actions';
 import * as logs from 'aws-cdk-lib/aws-logs';
+import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
+import * as cloudwatch_actions from 'aws-cdk-lib/aws-cloudwatch-actions';
 import * as events from 'aws-cdk-lib/aws-events';
 import * as events_targets from 'aws-cdk-lib/aws-events-targets';
 import { Construct } from 'constructs';
@@ -81,6 +83,9 @@ export class Ec2Stack extends cdk.Stack {
       assumedBy: new iam.ServicePrincipal('ec2.amazonaws.com'),
       managedPolicies: [
         iam.ManagedPolicy.fromAwsManagedPolicyName('AmazonSSMManagedInstanceCore'),
+        // Lets the CloudWatch agent (installed in user-data.sh) publish
+        // memory/swap/disk metrics, which EC2 can't collect on its own.
+        iam.ManagedPolicy.fromAwsManagedPolicyName('CloudWatchAgentServerPolicy'),
       ],
     });
 
@@ -184,6 +189,36 @@ export class Ec2Stack extends cdk.Stack {
       allocationId: this.eip.attrAllocationId,
       instanceId: this.instance.instanceId,
     });
+
+    // Memory/disk alarms on the CloudWatch agent's InstanceId rollup
+    // metrics. Memory is sustained over 15 minutes so a deploy's image pull
+    // or a single large request doesn't page anyone.
+    const alarmAction = new cloudwatch_actions.SnsAction(props.alarmTopic);
+    const guestAlarms: Array<[string, string, number, number]> = [
+      // [id, metricName, threshold %, evaluation periods of 5 min]
+      ['MemoryHighAlarm', 'mem_used_percent', 85, 3],
+      ['DiskHighAlarm', 'disk_used_percent', 85, 1],
+    ];
+    for (const [id, metricName, threshold, evaluationPeriods] of guestAlarms) {
+      const alarm = new cloudwatch.Alarm(this, id, {
+        alarmName: `${stackName}-${metricName.replace(/_/g, '-')}`,
+        metric: new cloudwatch.Metric({
+          namespace: 'CWAgent',
+          metricName,
+          dimensionsMap: { InstanceId: this.instance.instanceId },
+          statistic: 'Average',
+          period: cdk.Duration.minutes(5),
+        }),
+        threshold,
+        evaluationPeriods,
+        comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+        // No data = agent not running or instance stopped (nightly shutdown);
+        // neither should page.
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      });
+      alarm.addAlarmAction(alarmAction);
+      alarm.addOkAction(alarmAction);
+    }
 
     // DNS: point the domain directly at the Elastic IP.
     const hostedZone = route53.HostedZone.fromHostedZoneAttributes(this, 'HostedZone', {

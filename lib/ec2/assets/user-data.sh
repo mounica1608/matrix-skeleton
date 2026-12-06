@@ -12,6 +12,19 @@ REQUIRED_ENV_VARS="__REQUIRED_ENV_VARS__"
 APP_DIR="/opt/casemaster"
 mkdir -p "$APP_DIR"
 
+# --- Swap: a buffer so a memory spike slows the box down instead of the
+# kernel OOM-killing processes (which previously took the CodeDeploy agent
+# down with them and left the instance unreachable).
+if [[ ! -f /swapfile ]]; then
+  fallocate -l 4G /swapfile
+  chmod 600 /swapfile
+  mkswap /swapfile
+  echo '/swapfile none swap defaults 0 0' >> /etc/fstab
+fi
+swapon -a
+sysctl -w vm.swappiness=10
+echo 'vm.swappiness=10' > /etc/sysctl.d/99-swappiness.conf
+
 # --- AWS CLI v2 (not preinstalled on Amazon Linux 2023) ---------------------
 # curl-minimal ships preinstalled and conflicts with the full curl package
 # (dnf refuses to install both) — curl-minimal already supports everything
@@ -23,6 +36,24 @@ unzip -q /tmp/awscliv2.zip -d /tmp
 
 # --- Docker + Docker Compose plugin -----------------------------------------
 dnf install -y docker
+
+# Container logs go to journald, which (unlike Docker's json-file driver)
+# can expire by age: keep 7 days, capped at 1G so a log burst can't fill
+# the disk. `docker logs` still works with this driver. Rate limiting is
+# off so a chatty worker doesn't get lines silently dropped.
+mkdir -p /etc/docker /etc/systemd/journald.conf.d /var/log/journal
+cat > /etc/docker/daemon.json <<'DOCKERCONF'
+{ "log-driver": "journald" }
+DOCKERCONF
+cat > /etc/systemd/journald.conf.d/casemaster.conf <<'JOURNALD'
+[Journal]
+Storage=persistent
+MaxRetentionSec=7day
+SystemMaxUse=1G
+RateLimitIntervalSec=0
+JOURNALD
+systemctl restart systemd-journald
+
 systemctl enable --now docker
 usermod -aG docker ec2-user
 
@@ -39,6 +70,28 @@ wget "https://aws-codedeploy-${REGION}.s3.${REGION}.amazonaws.com/latest/install
 chmod +x ./install
 ./install auto
 systemctl enable --now codedeploy-agent
+
+# --- CloudWatch agent: EC2's built-in metrics can't see inside the guest,
+# so memory/swap/disk usage is only visible if the agent publishes it.
+# aggregation_dimensions adds an InstanceId-only rollup of each metric,
+# which is what the alarms in ec2-stack.ts match on.
+dnf install -y amazon-cloudwatch-agent
+cat > /opt/aws/amazon-cloudwatch-agent/etc/casemaster.json <<'CWAGENT'
+{
+  "metrics": {
+    "namespace": "CWAgent",
+    "append_dimensions": { "InstanceId": "${aws:InstanceId}" },
+    "aggregation_dimensions": [["InstanceId"]],
+    "metrics_collected": {
+      "mem": { "measurement": ["mem_used_percent"], "metrics_collection_interval": 60 },
+      "swap": { "measurement": ["swap_used_percent"], "metrics_collection_interval": 60 },
+      "disk": { "measurement": ["used_percent"], "resources": ["/"], "metrics_collection_interval": 300 }
+    }
+  }
+}
+CWAGENT
+/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl \
+  -a fetch-config -m ec2 -s -c file:/opt/aws/amazon-cloudwatch-agent/etc/casemaster.json
 
 # --- Pull secrets from SSM into an env file for docker compose --------------
 IFS=',' read -ra ENV_VAR_ARRAY <<< "$REQUIRED_ENV_VARS"
@@ -71,9 +124,14 @@ services:
     volumes:
       - redis-data:/data
 
+  # mem_limit on app/celery-worker: if either leaks, the kernel kills and
+  # restarts that one container instead of starving the whole box. Sized
+  # for a t3a.large (8GB): the worker gets the bulk because EasyOCR on a
+  # scanned PDF page peaks at ~2-3GB per job; the web app does no OCR.
   app:
     image: ${ECR_URI}:${ENVIRONMENT}
     restart: always
+    mem_limit: 2g
     env_file: .env
     depends_on:
       - redis
@@ -85,7 +143,10 @@ services:
   celery-worker:
     image: ${ECR_URI}:${ENVIRONMENT}
     restart: always
-    command: ["celery", "-A", "app.main:celery", "worker", "--loglevel=info", "--concurrency=2"]
+    # Each child process loads its own copy of torch + the embedding model and
+    # never frees it; recycle children after 50 tasks or ~1.2GB RSS (in KB).
+    command: ["celery", "-A", "app.main:celery", "worker", "--loglevel=info", "--concurrency=2", "--max-tasks-per-child=50", "--max-memory-per-child=1200000"]
+    mem_limit: 5g
     env_file: .env
     depends_on:
       - redis
@@ -192,6 +253,23 @@ aws ecr get-login-password --region ${REGION} | docker login --username AWS --pa
 LOGINSCRIPT
 chmod +x /usr/local/bin/casemaster-ecr-login.sh
 
+# --- Compose wrapper: picks the same files the CodeDeploy ApplicationStart
+# hook does. Without it, a reboot (e.g. the nightly stop/start) runs plain
+# `docker compose up -d`, which recreates app/celery-worker without
+# .env.lawconnect and silently switches Law Connect off until the next deploy.
+cat > /usr/local/bin/casemaster-compose.sh <<COMPOSEWRAP
+#!/bin/bash
+set -euo pipefail
+cd ${APP_DIR}
+FILES=(-f docker-compose.yml)
+if [[ -f docker-compose.lawconnect.yml && -f .env.lawconnect ]] && grep -qi '^LC_ENABLED=true' .env.lawconnect; then
+  export LC_IMAGE="${ECR_URI}:${ENVIRONMENT}"
+  FILES+=(-f docker-compose.lawconnect.yml)
+fi
+exec docker compose "\${FILES[@]}" "\$@"
+COMPOSEWRAP
+chmod +x /usr/local/bin/casemaster-compose.sh
+
 # --- systemd unit to manage the compose stack (so it restarts on reboot) ---
 cat > /etc/systemd/system/casemaster.service <<UNIT
 [Unit]
@@ -204,8 +282,8 @@ Type=oneshot
 RemainAfterExit=true
 WorkingDirectory=${APP_DIR}
 ExecStartPre=/usr/local/bin/casemaster-ecr-login.sh
-ExecStart=/usr/bin/docker compose up -d
-ExecStop=/usr/bin/docker compose down
+ExecStart=/usr/local/bin/casemaster-compose.sh up -d
+ExecStop=/usr/local/bin/casemaster-compose.sh down
 TimeoutStartSec=0
 
 [Install]
