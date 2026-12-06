@@ -244,7 +244,6 @@ export class PipelineStack extends cdk.Stack {
       LLM_CONCURRENCY: '5',                // max parallel LLM calls
       TRANSLATION_BATCH_SIZE: '10',        // pages bundled per translation LLM call
       JWT_LEEWAY_SECONDS: '120',
-      OLLAMA_URL: 'http://ollama:11434',   // only used when LLM_PROVIDER=ollama
       // Retrieval / reranker tuning
       EMBEDDING_MODEL: 'BAAI/bge-small-en-v1.5', // MUST match the model the dev precedent DB was re-embedded with
       RERANK_ENABLED: 'true',              // defaults to false — set true to turn the reranker ON
