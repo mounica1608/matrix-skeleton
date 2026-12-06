@@ -147,9 +147,13 @@ export class Ec2Stack extends cdk.Stack {
 
     // Case files: the browser uploads big files straight here in parts
     // (castemaster.ai/app/upload_router.py) instead of one long POST to the
-    // API that dies on any network blip. The API copies each file to its disk
-    // when the case is created and deletes it here, so objects are only ever
-    // in flight: unfinished uploads go after a day, anything left after three.
+    // API that dies on any network blip.
+    //   uploads/<user>/...      in flight: the API copies each file to its disk
+    //                           when the case is created, then moves it to
+    //                           originals/. Unfinished uploads go after a day,
+    //                           anything left after three.
+    //   originals/<job id>/...  the case's original documents, kept forever
+    //                           (Supabase Storage can't hold files over 50 MB).
     const uploadsBucket = new s3.Bucket(this, 'UploadsBucket', {
       bucketName: `${stackName}-uploads-${cdk.Stack.of(this).account}`,
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
@@ -163,10 +167,10 @@ export class Ec2Stack extends cdk.Stack {
         exposedHeaders: ['ETag'],
         maxAge: 3600,
       }],
-      lifecycleRules: [{
-        abortIncompleteMultipartUploadAfter: cdk.Duration.days(1),
-        expiration: cdk.Duration.days(3),
-      }],
+      lifecycleRules: [
+        { abortIncompleteMultipartUploadAfter: cdk.Duration.days(1) },
+        { prefix: 'uploads/', expiration: cdk.Duration.days(3) },
+      ],
       removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
     // Presigned part URLs are signed with the instance role, so it needs the
