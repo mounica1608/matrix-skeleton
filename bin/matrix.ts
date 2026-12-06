@@ -190,6 +190,11 @@ if (computeMode === 'ecs') {
     githubBranch: devConfig.githubBranch,
     loggingConfig: devConfig.logging,
     instanceType: (devConfig as any).ec2?.instanceType,
+    uploadCorsOrigins: [
+      `https://${projectsConfig.casemaster.frontend.domains.dev}`,
+      'http://localhost:5173',
+      'http://localhost:5176',
+    ],
     nightlyShutdown: (devConfig as any).ec2?.nightlyShutdown,
     description: 'EC2 instance + CodeDeploy pipeline for CaseMaster AI dev environment (cost-cut mode)',
     tags: {

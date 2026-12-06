@@ -3,6 +3,7 @@ import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as ecr from 'aws-cdk-lib/aws-ecr';
 import * as s3 from 'aws-cdk-lib/aws-s3';
+import * as ssm from 'aws-cdk-lib/aws-ssm';
 import * as sns from 'aws-cdk-lib/aws-sns';
 import * as route53 from 'aws-cdk-lib/aws-route53';
 import * as route53_targets from 'aws-cdk-lib/aws-route53-targets';
@@ -38,6 +39,8 @@ export interface Ec2StackProps extends cdk.StackProps {
     retentionDays: number;
   };
   instanceType?: string;
+  // Sites allowed to PUT case files straight into the uploads bucket.
+  uploadCorsOrigins: string[];
   nightlyShutdown?: {
     enabled: boolean;
     // Cron expressions are UTC. Values here are examples for 1am/6am IST.
@@ -141,6 +144,47 @@ export class Ec2Stack extends cdk.Stack {
     instanceRole.addManagedPolicy(
       iam.ManagedPolicy.fromAwsManagedPolicyName('service-role/AmazonEC2RoleforAWSCodeDeploy')
     );
+
+    // Case files: the browser uploads big files straight here in parts
+    // (castemaster.ai/app/upload_router.py) instead of one long POST to the
+    // API that dies on any network blip. The API copies each file to its disk
+    // when the case is created and deletes it here, so objects are only ever
+    // in flight: unfinished uploads go after a day, anything left after three.
+    const uploadsBucket = new s3.Bucket(this, 'UploadsBucket', {
+      bucketName: `${stackName}-uploads-${cdk.Stack.of(this).account}`,
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      enforceSSL: true,
+      cors: [{
+        allowedOrigins: props.uploadCorsOrigins,
+        allowedMethods: [s3.HttpMethods.PUT],
+        allowedHeaders: ['*'],
+        // The browser needs each part's ETag to complete the upload.
+        exposedHeaders: ['ETag'],
+        maxAge: 3600,
+      }],
+      lifecycleRules: [{
+        abortIncompleteMultipartUploadAfter: cdk.Duration.days(1),
+        expiration: cdk.Duration.days(3),
+      }],
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+    });
+    // Presigned part URLs are signed with the instance role, so it needs the
+    // part-level actions too.
+    uploadsBucket.grantReadWrite(instanceRole);
+    instanceRole.addToPolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ['s3:AbortMultipartUpload', 's3:ListMultipartUploadParts'],
+        resources: [uploadsBucket.arnForObjects('*')],
+      })
+    );
+    // Picked up by the deploy hook, which rebuilds .env from this SSM path.
+    new ssm.StringParameter(this, 'UploadsBucketParameter', {
+      parameterName: `/${ssmParameterPrefix}/UPLOADS_BUCKET`,
+      stringValue: uploadsBucket.bucketName,
+      description: 'S3 bucket the browser uploads large case files to',
+    });
 
     // Elastic IP: stable address across instance stop/start and
     // redeploys, so DNS doesn't need to change on every restart.
