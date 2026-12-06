@@ -169,7 +169,11 @@ export class Ec2Stack extends cdk.Stack {
       vpc: props.vpc,
       vpcSubnets: { subnetType: ec2.SubnetType.PUBLIC },
       instanceType: new ec2.InstanceType(props.instanceType ?? 't3.medium'),
-      machineImage: ec2.MachineImage.latestAmazonLinux2023(),
+      // Pinned in cdk.context.json: a new AMI means a new instance (and an empty
+      // disk), so it must be a deliberate change, not whatever was newest when
+      // someone ran `cdk deploy`. To upgrade: `cdk context --reset <key>`, deploy,
+      // then redeploy the app (the new box only gets the stack via CodeDeploy).
+      machineImage: ec2.MachineImage.latestAmazonLinux2023({ cachedInContext: true }),
       securityGroup,
       role: instanceRole,
       userData,
@@ -330,6 +334,9 @@ export class Ec2Stack extends cdk.Stack {
           AWS_ACCOUNT_ID: { value: cdk.Stack.of(this).account },
           AWS_DEFAULT_REGION: { value: cdk.Stack.of(this).region },
           ECR_REPOSITORY_URI: { value: props.ecrRepository.repositoryUri },
+          // Also pushed as an image tag, so a fresh instance can start the stack
+          // (compose references ":<environment>") before its first deploy.
+          ENVIRONMENT: { value: props.environment },
         },
       },
       buildSpec: codebuild.BuildSpec.fromSourceFilename('buildspec-ec2.yml'),
