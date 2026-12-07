@@ -43,8 +43,8 @@ export interface Ec2StackProps extends cdk.StackProps {
   uploadCorsOrigins: string[];
   nightlyShutdown?: {
     enabled: boolean;
-    // Cron expressions are UTC. Values here are examples for 1am/6am IST.
-    shutdownCron: string;
+    // UTC cron for the morning start. The box stops itself at night, once no
+    // case is running (castemaster.ai repo: scripts/codedeploy/nightly_stop.sh).
     startupCron: string;
   };
 }
@@ -285,24 +285,15 @@ export class Ec2Stack extends cdk.Stack {
       ttl: cdk.Duration.minutes(5),
     });
 
-    // Nightly shutdown: stop the instance during low-traffic hours to
-    // save on EC2 compute billing (EBS storage still bills regardless).
-    // A plain stop/start on the SAME instance keeps the Elastic IP
-    // associated automatically — no re-association needed on startup.
+    // Nightly shutdown: the instance is off during low-traffic hours to save
+    // on EC2 compute billing (EBS storage still bills regardless). It stops
+    // itself (the backend deploy installs a 01:00 IST timer that waits until
+    // no case is running), because a rule stopping it on the clock killed any
+    // case still processing. Only the morning start is scheduled here. A plain
+    // stop/start on the SAME instance keeps the Elastic IP associated
+    // automatically — no re-association needed on startup.
     if (props.nightlyShutdown?.enabled) {
-      const { shutdownCron, startupCron } = props.nightlyShutdown;
-
-      new events.Rule(this, 'NightlyInstanceStop', {
-        ruleName: `${stackName}-nightly-stop`,
-        schedule: events.Schedule.expression(`cron(${shutdownCron})`),
-        targets: [
-          new events_targets.AwsApi({
-            service: 'EC2',
-            action: 'stopInstances',
-            parameters: { InstanceIds: [this.instance.instanceId] },
-          }),
-        ],
-      });
+      const { startupCron } = props.nightlyShutdown;
 
       new events.Rule(this, 'MorningInstanceStart', {
         ruleName: `${stackName}-morning-start`,

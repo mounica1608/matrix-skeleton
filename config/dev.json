@@ -30,7 +30,6 @@
     "instanceType": "t3a.large",
     "nightlyShutdown": {
       "enabled": true,
-      "shutdownCron": "30 19 * * ? *",
       "startupCron": "30 0 * * ? *"
     }
   },
